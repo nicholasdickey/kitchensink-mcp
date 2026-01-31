@@ -86,11 +86,25 @@ function readWidgetHtml(): string {
 }
 
 function toolDescriptorMeta() {
+  // Allow configuring origins via environment for deploys (e.g. Render/CDN + upstream MCP)
+  const assetsOrigin =
+    (process.env.ASSETS_ORIGIN || process.env.BASE_URL || "").replace(/\/+$/, "") ||
+    "http://localhost:4444";
+  const mcpOrigin = (process.env.MCP_ORIGIN || "").replace(/\/+$/, "");
+
+  const widgetCSP = {
+    // Browser will open SSE connections to the MCP origin; keep empty array if not configured.
+    connect_domains: mcpOrigin ? [mcpOrigin] : [],
+    // Where widget resources (JS/CSS/images) are allowed to be loaded from.
+    resource_domains: [assetsOrigin],
+  };
+
   return {
     "openai/outputTemplate": TEMPLATE_URI,
     "openai/toolInvocation/invoking": "Preparing the kitchen sink widget",
     "openai/toolInvocation/invoked": "Widget rendered",
     "openai/widgetAccessible": true,
+    "openai/widgetCSP": widgetCSP,
   } as const;
 }
 
@@ -357,6 +371,74 @@ async function handlePostMessage(
   }
 }
 
+function setContentType(res: ServerResponse, filePath: string): void {
+  const ext = path.extname(filePath).toLowerCase();
+  const map: Record<string, string> = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".json": "application/json",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+  };
+  res.setHeader("Content-Type", map[ext] ?? "application/octet-stream");
+}
+
+async function tryServeStatic(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL
+): Promise<boolean> {
+  if (req.method === "GET" && url.pathname === "/health") {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("OK");
+    return true;
+  }
+
+  if (req.method !== "GET") return false;
+
+  let rel = url.pathname === "/" ? "/kitchen-sink-lite.html" : url.pathname;
+  const allowed =
+    rel.startsWith("/assets/") ||
+    rel.endsWith(".html") ||
+    rel.endsWith(".js") ||
+    rel.endsWith(".css");
+  if (!allowed) return false;
+
+  rel = rel.replace(/^\/+/, "").replace(/^assets\/+/, "");
+  const filePath = path.join(ASSETS_DIR, rel);
+  const normalized = path.resolve(filePath);
+  if (!normalized.startsWith(ASSETS_DIR)) return false;
+
+  if (!fs.existsSync(normalized) || !fs.statSync(normalized).isFile()) {
+    console.error("[tryServeStatic] 404", {
+      pathname: url.pathname,
+      filePath: normalized,
+      assetsDir: ASSETS_DIR,
+      exists: fs.existsSync(ASSETS_DIR),
+      kitchenFiles: fs.existsSync(ASSETS_DIR)
+        ? fs.readdirSync(ASSETS_DIR).filter((f) => f.includes("kitchen"))
+        : [],
+    });
+    return false;
+  }
+
+  if (/\-[0-9a-f]{4}\.(js|css)$/i.test(normalized) || /\.(js|css)$/i.test(normalized)) {
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+  } else {
+    res.setHeader("Cache-Control", "no-cache");
+  }
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  setContentType(res, normalized);
+  fs.createReadStream(normalized).pipe(res);
+  return true;
+}
+
 const portEnv = Number(process.env.PORT ?? 8000);
 const port = Number.isFinite(portEnv) ? portEnv : 8000;
 
@@ -368,6 +450,11 @@ const httpServer = createServer(
     }
 
     const url = new URL(req.url, `http://${req.headers.host ?? "localhost"}`);
+
+    if (req.method === "GET" && (url.pathname.endsWith(".js") || url.pathname.endsWith(".css"))) {
+      console.log("[request]", req.method, url.pathname);
+    }
+    if (await tryServeStatic(req, res, url)) return;
 
     if (
       req.method === "OPTIONS" &&
@@ -392,9 +479,12 @@ const httpServer = createServer(
       return;
     }
 
-    res.writeHead(404).end("Not Found");
+    res.writeHead(404, { "Access-Control-Allow-Origin": "*" }).end("Not Found");
   }
 );
+
+// Keep long-lived SSE connections open (no request timeout)
+httpServer.timeout = 0;
 
 httpServer.on("clientError", (err: Error, socket) => {
   console.error("HTTP client error", err);
